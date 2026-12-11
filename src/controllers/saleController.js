@@ -251,7 +251,16 @@ if (item.kilosVendidos === undefined) {
 
       // Calcular costo proporcional para ventas sueltas
       let precioCompraHisto = product.precioCompra;
-      if (item.esVentaSuelta && product.esBolsaAlimento && product.kilosPorBolsa > 0) {
+      const costoGenerico = Number(item.precioCompra);
+      if (
+         product.esGenerico &&
+         item.precioCompra !== undefined &&
+         item.precioCompra !== null &&
+         Number.isFinite(costoGenerico) &&
+         costoGenerico >= 0
+      ) {
+         precioCompraHisto = costoGenerico;
+      } else if (item.esVentaSuelta && product.esBolsaAlimento && product.kilosPorBolsa > 0) {
          precioCompraHisto = (product.precioCompra / product.kilosPorBolsa) * kilosVendidosCalculados;
       }
 
@@ -679,11 +688,18 @@ const updateSale = async (req, res) => {
         newConsumed.set(String(product._id), (newConsumed.get(String(product._id)) || 0) + item.cantidad);
       }
 
+      const costoGenerico = Number(item.precioCompra);
+      const precioCompraUnit = old
+        ? old.precioCompra
+        : (product.esGenerico && item.precioCompra !== undefined && item.precioCompra !== null && Number.isFinite(costoGenerico) && costoGenerico >= 0
+            ? costoGenerico
+            : product.precioCompra);
+
       saleItems.push({
         producto: product._id,
         cantidad: item.cantidad,
         precioVentaHisto: unitPrice,
-        precioCompraHisto: old ? old.precioCompra : product.precioCompra,
+        precioCompraHisto: precioCompraUnit,
         subtotal: itemSubtotal,
         esVentaSuelta: false,
       });
