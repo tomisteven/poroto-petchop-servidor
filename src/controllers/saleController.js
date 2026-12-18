@@ -74,6 +74,13 @@ const getSaleById = async (req, res) => {
 // @route   POST /api/sales
 // @access  Private
 const createSale = async (req, res) => {
+  if (req.user?.rol === 'demo') {
+    return res.status(403).json({
+      code: 'DEMO_SALE_BLOCKED',
+      message: 'Con el usuario de demostración no se puede generar la venta. La venta se realizaría correctamente con un usuario autorizado.',
+    });
+  }
+
   try {
     const { items, descuento, metodoPago, montoPagado, cliente, notas, fecha } = req.body;
 
