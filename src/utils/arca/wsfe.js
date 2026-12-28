@@ -1,6 +1,50 @@
+const http = require('http');
+const https = require('https');
 const { XMLParser } = require('fast-xml-parser');
 const { getArcaConfig } = require('./config');
 const { getTa } = require('./wsaa');
+
+// AFIP WSFEv1 (servicios1/servicios2) usa una clave DH de 1024 bits que OpenSSL 3
+// rechaza por defecto con ERR_SSL_DH_KEY_TOO_SMALL. Bajamos el security level solo
+// para esta conexión TLS 1.2; la validación del certificado sigue activa.
+const AFIP_TLS_OPTIONS = {
+  minVersion: 'TLSv1.2',
+  ciphers: 'DEFAULT@SECLEVEL=1',
+};
+
+const postSoap = (urlString, soap, soapAction) =>
+  new Promise((resolve, reject) => {
+    const url = new URL(urlString);
+    const isHttps = url.protocol === 'https:';
+    const payload = Buffer.from(soap, 'utf8');
+    const options = {
+      hostname: url.hostname,
+      port: url.port || (isHttps ? 443 : 80),
+      path: `${url.pathname}${url.search}`,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'text/xml; charset=utf-8',
+        SOAPAction: soapAction,
+        'Content-Length': payload.length,
+      },
+      ...(isHttps ? AFIP_TLS_OPTIONS : {}),
+    };
+
+    const req = (isHttps ? https : http).request(options, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => {
+        resolve({
+          ok: res.statusCode >= 200 && res.statusCode < 300,
+          status: res.statusCode,
+          text: Buffer.concat(chunks).toString('utf8'),
+        });
+      });
+    });
+    req.setTimeout(30000, () => req.destroy(new Error('Timeout conectando con WSFEv1')));
+    req.on('error', reject);
+    req.end(payload);
+  });
 
 const AR_NS = 'http://ar.gov.afip.dif.FEV1/';
 
@@ -63,15 +107,8 @@ const callWsfe = async (method, innerXml) => {
   </soapenv:Body>
 </soapenv:Envelope>`;
 
-  const res = await fetch(cfg.endpoints.wsfe, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'text/xml; charset=utf-8',
-      SOAPAction: `"${AR_NS}${method}"`,
-    },
-    body: soap,
-  });
-  const text = await res.text();
+  const res = await postSoap(cfg.endpoints.wsfe, soap, `"${AR_NS}${method}"`);
+  const text = res.text;
   const parsed = parser.parse(text);
   const fault = findKey(parsed, 'Fault');
   if (fault) {
