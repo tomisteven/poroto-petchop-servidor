@@ -13,6 +13,7 @@ const {
   getCashClose,
   getCashFlow,
   getDashboardExtra,
+  getMonthlyComparison,
   getProductAnalysis,
   getLatestSales,
   getTaxes,
@@ -31,6 +32,7 @@ router.get('/sales-heatmap', protect, getSalesHeatmap);
 router.get('/cash-close', protect, getCashClose);
 router.get('/cash-flow', protect, getCashFlow);
 router.get('/dashboard-extra', protect, getDashboardExtra);
+router.get('/monthly-comparison', protect, getMonthlyComparison);
 router.get('/product-analysis', protect, getProductAnalysis);
 router.get('/latest-sales', protect, getLatestSales);
 router.get('/taxes', protect, getTaxes);

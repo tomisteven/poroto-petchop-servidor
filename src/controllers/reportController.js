@@ -2,6 +2,9 @@
 const Sale = require('../models/Sale');
 const Product = require('../models/Product');
 const Expense = require('../models/Expense');
+const Invoice = require('../models/Invoice');
+const Customer = require('../models/Customer');
+const { getArcaConfig } = require('../utils/arca/config');
 
 // Helper para obtener el inicio del día en Argentina (UTC-3)
 const getArgStartOfDay = (date = new Date()) => {
@@ -1255,6 +1258,253 @@ const getTaxes = async (req, res) => {
   }
 };
 
+// @desc    Comparativa mes a mes: ventas, ganancias, gastos, facturación electrónica y clientes
+// @route   GET /api/reports/monthly-comparison?months=12
+const getMonthlyComparison = async (req, res) => {
+  try {
+    const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+    const round1 = (n) => Math.round((Number(n) || 0) * 10) / 10;
+    const pctVar = (current, previous) => {
+      if (previous === null || previous === undefined) return null;
+      if (!Number.isFinite(previous) || !Number.isFinite(current)) return null;
+      if (previous <= 0) return null;
+      return round1(((current - previous) / previous) * 100);
+    };
+
+    const monthsRaw = parseInt(req.query.months, 10);
+    const monthsCount = Number.isFinite(monthsRaw) ? Math.min(Math.max(monthsRaw, 3), 24) : 12;
+
+    const argStr = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Argentina/Buenos_Aires' });
+    const [currentY, currentM] = argStr.split('-').map(Number);
+
+    const monthLabels = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
+    const monthLabelsLong = ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'];
+    const monthKey = (y, m) => `${y}-${String(m).padStart(2, '0')}`;
+
+    const rangeMonths = [];
+    for (let i = monthsCount - 1; i >= 0; i--) {
+      const d = new Date(Date.UTC(currentY, currentM - 1 - i, 1));
+      const y = d.getUTCFullYear();
+      const m = d.getUTCMonth() + 1;
+      rangeMonths.push({
+        key: monthKey(y, m),
+        y,
+        m,
+        nombre: `${monthLabels[m - 1]} ${String(y).slice(2)}`,
+        nombreLargo: `${monthLabelsLong[m - 1]} ${y}`,
+      });
+    }
+
+    const first = rangeMonths[0];
+    const startExtended = new Date(Date.UTC(first.y, first.m - 13, 1, 3, 0, 0, 0));
+    const startRange = new Date(Date.UTC(first.y, first.m - 1, 1, 3, 0, 0, 0));
+    const now = new Date();
+    const TZ = 'America/Argentina/Buenos_Aires';
+    const monthExpr = (field) => ({ $dateToString: { format: '%Y-%m', date: field, timezone: TZ } });
+
+    const cfg = getArcaConfig();
+
+    const [salesAgg, expensesAgg, invoicesAgg, customersAgg, topProductsAgg] = await Promise.all([
+      Sale.aggregate([
+        { $match: { fecha: { $gte: startExtended, $lte: now }, estado: 'completada' } },
+        { $unwind: '$items' },
+        {
+          $group: {
+            _id: '$_id',
+            fecha: { $first: '$fecha' },
+            totalFinal: { $first: '$totalFinal' },
+            impuestosPago: { $first: { $ifNull: ['$impuestosPago', 0] } },
+            costoVenta: { $sum: { $multiply: ['$items.precioCompraHisto', '$items.cantidad'] } },
+            unidades: { $sum: '$items.cantidad' },
+          },
+        },
+        {
+          $group: {
+            _id: monthExpr('$fecha'),
+            facturacion: { $sum: '$totalFinal' },
+            tickets: { $sum: 1 },
+            costoVentas: { $sum: '$costoVenta' },
+            impuestosPago: { $sum: '$impuestosPago' },
+            unidades: { $sum: '$unidades' },
+          },
+        },
+      ]),
+      Expense.aggregate([
+        { $match: { fecha: { $gte: startExtended, $lte: now } } },
+        { $group: { _id: monthExpr('$fecha'), gastos: { $sum: '$monto' } } },
+      ]),
+      Invoice.aggregate([
+        { $match: { ambiente: cfg.ambiente, estado: 'emitida', fecha: { $gte: startExtended, $lte: now } } },
+        { $group: { _id: monthExpr('$fecha'), facturas: { $sum: 1 }, montoFacturado: { $sum: '$importeTotal' } } },
+      ]),
+      Customer.aggregate([
+        { $match: { createdAt: { $gte: startExtended, $lte: now } } },
+        { $group: { _id: monthExpr('$createdAt'), clientesNuevos: { $sum: 1 } } },
+      ]),
+      Sale.aggregate([
+        { $match: { fecha: { $gte: startRange, $lte: now }, estado: 'completada' } },
+        { $unwind: '$items' },
+        {
+          $group: {
+            _id: { mes: monthExpr('$fecha'), producto: '$items.producto' },
+            nombrePromo: { $first: '$items.nombre' },
+            cantidad: { $sum: '$items.cantidad' },
+            ingresos: { $sum: '$items.subtotal' },
+          },
+        },
+        { $lookup: { from: 'products', localField: '_id.producto', foreignField: '_id', as: 'prod' } },
+        {
+          $addFields: {
+            nombre: {
+              $ifNull: [
+                { $arrayElemAt: ['$prod.nombre', 0] },
+                { $ifNull: ['$nombrePromo', 'Producto'] },
+              ],
+            },
+          },
+        },
+        { $sort: { cantidad: -1, ingresos: -1 } },
+        {
+          $group: {
+            _id: '$_id.mes',
+            nombre: { $first: '$nombre' },
+            cantidad: { $first: '$cantidad' },
+            ingresos: { $first: '$ingresos' },
+          },
+        },
+      ]),
+    ]);
+
+    const salesByMonth = new Map(salesAgg.map((s) => [s._id, s]));
+    const expensesByMonth = new Map(expensesAgg.map((e) => [e._id, e.gastos]));
+    const invoicesByMonth = new Map(invoicesAgg.map((i) => [i._id, i]));
+    const customersByMonth = new Map(customersAgg.map((c) => [c._id, c.clientesNuevos]));
+    const topByMonth = new Map(topProductsAgg.map((p) => [p._id, p]));
+
+    const buildMetrics = (key) => {
+      const s = salesByMonth.get(key);
+      const facturacion = round2(s?.facturacion || 0);
+      const tickets = s?.tickets || 0;
+      const costoVentas = round2(s?.costoVentas || 0);
+      const gananciaBruta = round2(facturacion - costoVentas);
+      const impuestosPago = round2(s?.impuestosPago || 0);
+      const gastos = round2(expensesByMonth.get(key) || 0);
+      const gananciaNeta = round2(gananciaBruta - impuestosPago - gastos);
+      const inv = invoicesByMonth.get(key);
+      const montoFacturado = round2(inv?.montoFacturado || 0);
+      const facturasCantidad = inv?.facturas || 0;
+      return {
+        facturacion,
+        tickets,
+        ticketPromedio: tickets > 0 ? round2(facturacion / tickets) : 0,
+        unidades: round2(s?.unidades || 0),
+        costoVentas,
+        gananciaBruta,
+        margenBrutoPct: facturacion > 0 ? round1((gananciaBruta / facturacion) * 100) : 0,
+        impuestosPago,
+        gastos,
+        gananciaNeta,
+        facturasCantidad,
+        montoFacturado,
+        porcentajeFacturado: facturacion > 0 ? round1((montoFacturado / facturacion) * 100) : null,
+        clientesNuevos: customersByMonth.get(key) || 0,
+      };
+    };
+
+    const varKeys = [
+      ['facturacionPct', 'facturacion'],
+      ['ticketsPct', 'tickets'],
+      ['ticketPromedioPct', 'ticketPromedio'],
+      ['unidadesPct', 'unidades'],
+      ['gananciaBrutaPct', 'gananciaBruta'],
+      ['gananciaNetaPct', 'gananciaNeta'],
+      ['gastosPct', 'gastos'],
+      ['facturasPct', 'facturasCantidad'],
+      ['montoFacturadoPct', 'montoFacturado'],
+      ['clientesPct', 'clientesNuevos'],
+    ];
+
+    const months = rangeMonths.map((rm) => {
+      const current = buildMetrics(rm.key);
+      const prevDate = new Date(Date.UTC(rm.y, rm.m - 2, 1));
+      const prevKey = monthKey(prevDate.getUTCFullYear(), prevDate.getUTCMonth() + 1);
+      const prev = buildMetrics(prevKey);
+      const prevYear = buildMetrics(monthKey(rm.y - 1, rm.m));
+      const variacion = {};
+      const variacionAnual = {};
+      for (const [label, field] of varKeys) {
+        variacion[label] = pctVar(current[field], prev[field]);
+        variacionAnual[label] = pctVar(current[field], prevYear[field]);
+      }
+      const top = topByMonth.get(rm.key);
+      return {
+        mes: rm.key,
+        nombre: rm.nombre,
+        nombreLargo: rm.nombreLargo,
+        anio: rm.y,
+        numeroMes: rm.m,
+        ...current,
+        esMesActual: rm.key === monthKey(currentY, currentM),
+        productoTop: top ? { nombre: top.nombre, cantidad: round2(top.cantidad), ingresos: round2(top.ingresos) } : null,
+        variacion,
+        variacionAnual,
+        mesAnterior: {
+          mes: prevKey,
+          facturacion: prev.facturacion,
+          tickets: prev.tickets,
+          ticketPromedio: prev.ticketPromedio,
+          gananciaBruta: prev.gananciaBruta,
+          gastos: prev.gastos,
+          gananciaNeta: prev.gananciaNeta,
+          facturasCantidad: prev.facturasCantidad,
+          montoFacturado: prev.montoFacturado,
+        },
+      };
+    });
+
+    const totals = months.reduce(
+      (acc, m) => {
+        acc.facturacion += m.facturacion;
+        acc.costoVentas += m.costoVentas;
+        acc.gananciaBruta += m.gananciaBruta;
+        acc.impuestosPago += m.impuestosPago;
+        acc.gastos += m.gastos;
+        acc.gananciaNeta += m.gananciaNeta;
+        acc.tickets += m.tickets;
+        acc.unidades += m.unidades;
+        acc.facturasCantidad += m.facturasCantidad;
+        acc.montoFacturado += m.montoFacturado;
+        acc.clientesNuevos += m.clientesNuevos;
+        return acc;
+      },
+      {
+        facturacion: 0, costoVentas: 0, gananciaBruta: 0, impuestosPago: 0, gastos: 0, gananciaNeta: 0,
+        tickets: 0, unidades: 0, facturasCantidad: 0, montoFacturado: 0, clientesNuevos: 0,
+      }
+    );
+    Object.keys(totals).forEach((k) => { totals[k] = round2(totals[k]); });
+    totals.ticketPromedio = totals.tickets > 0 ? round2(totals.facturacion / totals.tickets) : 0;
+    totals.margenBrutoPct = totals.facturacion > 0 ? round1((totals.gananciaBruta / totals.facturacion) * 100) : 0;
+
+    const mejorMes = months.reduce(
+      (best, m) => (!best || m.facturacion > best.facturacion ? { mes: m.mes, nombre: m.nombre, nombreLargo: m.nombreLargo, facturacion: m.facturacion, gananciaNeta: m.gananciaNeta } : best),
+      null
+    );
+
+    res.json({
+      ambiente: cfg.ambiente,
+      mesesConsultados: monthsCount,
+      meses: months,
+      totales: totals,
+      promedioMensualFacturacion: monthsCount > 0 ? round2(totals.facturacion / monthsCount) : 0,
+      mejorMes,
+    });
+  } catch (error) {
+    console.error('Error comparativa mensual:', error);
+    res.status(500).json({ message: 'Error al obtener la comparativa mensual' });
+  }
+};
+
 module.exports = {
   getDailyReport,
   getWeeklyReport,
@@ -1268,6 +1518,7 @@ module.exports = {
   getCashClose,
   getCashFlow,
   getDashboardExtra,
+  getMonthlyComparison,
   getProductAnalysis,
   getLatestSales,
   getTaxes,
