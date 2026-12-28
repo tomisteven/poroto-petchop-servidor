@@ -8,6 +8,7 @@ const generateTicketNumber = require('../utils/generateTicketNumber');
 const { calcularPuntos } = require('../utils/loyalty');
 const { consumirKilos, devolverKilos, estadoInicial } = require('../utils/bolsaStock');
 const { calcularDeduccionesPago } = require('../config/paymentFees');
+const { normalizarReceptor, emitirFacturaARCA } = require('../utils/arca/facturar');
 
 // @desc    Obtener todas las ventas
 // @route   GET /api/sales
@@ -82,10 +83,23 @@ const createSale = async (req, res) => {
   }
 
   try {
-    const { items, descuento, metodoPago, montoPagado, cliente, notas, fecha } = req.body;
+    const { items, descuento, metodoPago, montoPagado, cliente, notas, fecha, facturar, factura } = req.body;
 
     if (!items || items.length === 0) {
       return res.status(400).json({ message: 'No hay productos en la venta' });
+    }
+
+    // Facturación automática desde el POS (opcional): validar antes de crear la venta
+    const quiereFacturar = Boolean(facturar);
+    if (quiereFacturar) {
+      if (req.user?.rol !== 'admin') {
+        return res.status(403).json({ message: 'Solo un administrador puede emitir facturas.' });
+      }
+      try {
+        normalizarReceptor(factura || {});
+      } catch (e) {
+        return res.status(400).json({ message: e.message });
+      }
     }
 
     // Fecha de venta retroactiva (ej: cargar ventas de un dia anterior)
@@ -368,7 +382,39 @@ if (item.kilosVendidos === undefined) {
     await StockMovement.insertMany(stockMovements);
     await Product.bulkWrite(productsToUpdate);
 
-    res.status(201).json(createdSale);
+    // Facturación automática: la venta ya quedó guardada aunque ARCA falle
+    let facturaEmitida = null;
+    let facturaError = null;
+    if (quiereFacturar) {
+      try {
+        const f = factura || {};
+        const { invoice, serialized } = await emitirFacturaARCA({
+          importe: totalFinal,
+          descripcion: f.descripcion || `Venta ${createdSale.numeroTicket}`,
+          docTipo: f.docTipo || 'consumidor_final',
+          docNro: f.docNro || '',
+          clienteNombre: f.clienteNombre || '',
+          condicionIvaReceptorId: f.condicionIvaReceptorId,
+          clienteId: customerDoc?._id || null,
+          empleadoId: req.user._id,
+          ventaId: createdSale._id,
+        });
+        createdSale.factura = invoice._id;
+        await createdSale.save();
+        facturaEmitida = serialized;
+      } catch (e) {
+        console.error('Error emitiendo factura de la venta:', e.message);
+        facturaError = e.message || 'No se pudo emitir la factura con ARCA.';
+      }
+    }
+
+    const response = createdSale.toObject();
+    if (quiereFacturar) {
+      if (facturaEmitida) response.facturaEmitida = facturaEmitida;
+      else response.facturaError = facturaError;
+    }
+
+    res.status(201).json(response);
   } catch (error) {
     res.status(400).json({ message: error.message });
   }

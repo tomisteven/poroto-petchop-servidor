@@ -69,6 +69,12 @@ const invoiceSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: 'Customer',
     },
+    venta: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Sale',
+      default: null,
+      index: true,
+    },
     empleado: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
