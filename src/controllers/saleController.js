@@ -4,11 +4,13 @@ const Product = require('../models/Product');
 const Promotion = require('../models/Promotion');
 const StockMovement = require('../models/StockMovement');
 const Customer = require('../models/Customer');
+const Invoice = require('../models/Invoice');
 const generateTicketNumber = require('../utils/generateTicketNumber');
 const { calcularPuntos } = require('../utils/loyalty');
 const { consumirKilos, devolverKilos, estadoInicial } = require('../utils/bolsaStock');
 const { calcularDeduccionesPago } = require('../config/paymentFees');
 const { normalizarReceptor, emitirFacturaARCA } = require('../utils/arca/facturar');
+const { getArcaConfig } = require('../utils/arca/config');
 
 // @desc    Obtener todas las ventas
 // @route   GET /api/sales
@@ -39,7 +41,7 @@ const getSales = async (req, res) => {
 
     const sales = await Sale.find(query)
       .populate('empleado', 'nombre')
-      .populate('cliente', 'nombre telefono')
+      .populate('cliente', 'nombre telefono documentoTipo documentoNumero condicionIvaReceptorId')
       .populate('items.producto', 'nombre sku')
       .populate('items.promocion', 'nombre numero')
       .sort({ fecha: -1 });
@@ -57,7 +59,7 @@ const getSaleById = async (req, res) => {
   try {
     const sale = await Sale.findById(req.params.id)
       .populate('empleado', 'nombre')
-      .populate('cliente', 'nombre telefono')
+      .populate('cliente', 'nombre telefono documentoTipo documentoNumero condicionIvaReceptorId')
       .populate('items.producto', 'nombre sku')
       .populate('items.promocion', 'nombre numero');
 
@@ -549,6 +551,89 @@ const cancelSale = async (req, res) => {
   }
 };
 
+// @desc    Emitir Factura C (ARCA) para una venta ya registrada
+// @route   POST /api/sales/:id/facturar
+// @access  Private/Admin
+const facturarSale = async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(404).json({ message: 'Venta no encontrada' });
+    }
+    const sale = await Sale.findById(req.params.id)
+      .populate('cliente', 'nombre documentoTipo documentoNumero condicionIvaReceptorId');
+    if (!sale) {
+      return res.status(404).json({ message: 'Venta no encontrada' });
+    }
+    if (sale.estado !== 'completada') {
+      return res.status(400).json({ message: 'No se puede facturar una venta anulada.' });
+    }
+    if (sale.factura) {
+      return res.status(409).json({ message: 'Esta venta ya tiene una factura emitida.' });
+    }
+    const cfg = getArcaConfig();
+    const yaFacturada = await Invoice.findOne({ venta: sale._id, ambiente: cfg.ambiente });
+    if (yaFacturada) {
+      sale.factura = yaFacturada._id;
+      await sale.save();
+      return res.status(409).json({ message: 'Esta venta ya tiene una factura emitida.' });
+    }
+
+    const total = Number(sale.totalFinal);
+    if (!Number.isFinite(total) || total <= 0) {
+      return res.status(400).json({ message: 'La venta no tiene un total facturable.' });
+    }
+
+    const body = req.body || {};
+    const c = sale.cliente;
+    const docTipoCli = String(c?.documentoTipo || '').toLowerCase();
+    const docNroCli = String(c?.documentoNumero || '').replace(/\D/g, '');
+
+    let docTipo = body.docTipo;
+    let docNro = body.docNro;
+    let clienteNombre = body.clienteNombre;
+    let condicionIvaReceptorId = body.condicionIvaReceptorId;
+
+    // Si no se indicó receptor, usar los datos fiscales del cliente de la venta (o Consumidor Final)
+    if (!docTipo) {
+      if (docTipoCli === 'cuit' && docNroCli.length === 11) {
+        docTipo = 'cuit';
+        docNro = docNroCli;
+        clienteNombre = clienteNombre || c.nombre || '';
+        condicionIvaReceptorId = condicionIvaReceptorId ?? c.condicionIvaReceptorId;
+      } else if (docTipoCli === 'dni' && docNroCli.length >= 6) {
+        docTipo = 'dni';
+        docNro = docNroCli;
+        clienteNombre = clienteNombre || c.nombre || '';
+        condicionIvaReceptorId = 5;
+      } else {
+        docTipo = 'consumidor_final';
+      }
+    }
+
+    normalizarReceptor({ docTipo, docNro, clienteNombre, condicionIvaReceptorId });
+
+    const { invoice, serialized } = await emitirFacturaARCA({
+      importe: total,
+      descripcion: body.descripcion || `Venta ${sale.numeroTicket}`,
+      docTipo,
+      docNro,
+      clienteNombre,
+      condicionIvaReceptorId,
+      clienteId: c?._id || null,
+      empleadoId: req.user._id,
+      ventaId: sale._id,
+    });
+
+    sale.factura = invoice._id;
+    await sale.save();
+
+    res.status(201).json({ invoice: serialized });
+  } catch (error) {
+    console.error('Error facturando venta:', error.message);
+    res.status(error.statusCode || 502).json({ message: error.message || 'No se pudo emitir la factura con ARCA.' });
+  }
+};
+
 const setSaleCustomer = async (req, res) => {
   try {
     const sale = await Sale.findById(req.params.id);
@@ -581,7 +666,7 @@ const setSaleCustomer = async (req, res) => {
     sale.puntosGanados = puntosNuevos;
     await sale.save();
 
-    const updated = await Sale.findById(sale._id).populate('cliente', 'nombre telefono');
+    const updated = await Sale.findById(sale._id).populate('cliente', 'nombre telefono documentoTipo documentoNumero condicionIvaReceptorId');
     res.json(updated);
   } catch (error) {
     res.status(400).json({ message: error.message });
@@ -887,7 +972,7 @@ const updateSale = async (req, res) => {
 
     const updated = await Sale.findById(sale._id)
       .populate('empleado', 'nombre')
-      .populate('cliente', 'nombre telefono')
+      .populate('cliente', 'nombre telefono documentoTipo documentoNumero condicionIvaReceptorId')
       .populate('items.producto', 'nombre sku')
       .populate('items.promocion', 'nombre numero');
 
@@ -902,6 +987,7 @@ module.exports = {
   getSaleById,
   createSale,
   cancelSale,
+  facturarSale,
   setSaleCustomer,
   updateSale
 };
