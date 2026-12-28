@@ -8,6 +8,9 @@ const customerSchema = new mongoose.Schema({
   esAfiliado: { type: Boolean, default: false },
   puntos: { type: Number, default: 0 },
   fechaAfiliacion: { type: Date },
+  documentoTipo: { type: String, default: '' }, // 'dni' | 'cuit' | ''
+  documentoNumero: { type: String, default: '' },
+  condicionIvaReceptorId: { type: Number, default: 5 },
   activo: { type: Boolean, default: true }
 }, { timestamps: true });
 

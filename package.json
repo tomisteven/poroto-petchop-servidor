@@ -18,9 +18,11 @@
     "cors": "^2.8.6",
     "dotenv": "^17.4.1",
     "express": "^5.2.1",
+    "fast-xml-parser": "^5.12.2",
     "jsonwebtoken": "^9.0.3",
     "mongoose": "^9.4.1",
-    "morgan": "^1.10.1"
+    "morgan": "^1.10.1",
+    "node-forge": "^1.5.0"
   },
   "devDependencies": {
     "nodemon": "^3.1.14"

@@ -34,6 +34,7 @@ const aiFeaturesRoutes = require('./src/routes/aiFeaturesRoutes');
 const aiFeatureHistoryRoutes = require('./src/routes/aiFeatureHistoryRoutes');
 const investmentRoutes = require('./src/routes/investmentRoutes');
 const systemConfigRoutes = require('./src/routes/systemConfigRoutes');
+const invoiceRoutes = require('./src/routes/invoiceRoutes');
 
 // Conectar a Base de Datos
 connectDB();
@@ -119,6 +120,7 @@ app.use('/api/ai-features', aiFeaturesRoutes);
 app.use('/api/ai-features-history', aiFeatureHistoryRoutes);
 app.use('/api/investments', investmentRoutes);
 app.use('/api/system-config', systemConfigRoutes);
+app.use('/api/invoices', invoiceRoutes);
 
 app.get('/', (req, res) => {
   res.send('API del Kiosco funcionando...');
